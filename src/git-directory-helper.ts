@@ -1,5 +1,6 @@
 import * as assert from 'assert'
 import * as core from '@actions/core'
+import * as exec from '@actions/exec'
 import * as fs from 'fs'
 import * as fsHelper from './fs-helper'
 import * as io from '@actions/io'
@@ -77,7 +78,11 @@ export async function prepareExistingDirectory(
       // Clean
       if (clean) {
         core.startGroup('Cleaning the repository')
-        if (!(await git.tryClean())) {
+        let cleaned = await git.tryClean()
+        if (!cleaned && (await restoreOwnership(repositoryPath))) {
+          cleaned = await git.tryClean()
+        }
+        if (!cleaned) {
           core.debug(
             `The clean command failed. This might be caused by: 1) path too long, 2) permission issue, or 3) file in use. For further investigation, manually run 'git clean -ffdx' on the directory '${repositoryPath}'.`
           )
@@ -114,9 +119,82 @@ export async function removeDirectoryContents(
   repositoryPath: string
 ): Promise<void> {
   core.info(`Deleting the contents of '${repositoryPath}'`)
+  try {
+    await removeEntries(repositoryPath)
+  } catch (error) {
+    if (!(await restoreOwnership(repositoryPath))) {
+      throw error
+    }
+    await removeEntries(repositoryPath)
+  }
+}
+
+async function removeEntries(repositoryPath: string): Promise<void> {
   for (const file of await fs.promises.readdir(repositoryPath)) {
     await io.rmRF(path.join(repositoryPath, file))
   }
+}
+
+/**
+ * Returns to the job's user every entry under `repositoryPath` that another
+ * user owns, and answers whether it did.
+ *
+ * A runner that keeps its work directory between jobs gives the next job
+ * whatever the last one left there. A job that runs in a container runs as
+ * the container's user, root unless the image names another, and the files
+ * it writes into the work directory stay that user's. Such a job returns
+ * them to the runner's user as its last step, and a job that never reaches
+ * that step (the runner lost, the job stopped at its time limit) leaves
+ * them: the next job's user can remove no entry inside a directory another
+ * user owns, so the clean fails and so does the removal of the directory's
+ * contents, and every job the runner takes fails at its checkout.
+ *
+ * The entries go back through `sudo -n chown`, which needs no password on
+ * the runners that keep their work directory. A job running as root, a host
+ * without user IDs, a directory holding no entry of another user and a
+ * `sudo` that refuses each answer false, the last with a warning naming the
+ * entry found.
+ */
+export async function restoreOwnership(
+  repositoryPath: string
+): Promise<boolean> {
+  if (
+    process.platform === 'win32' ||
+    typeof process.getuid !== 'function' ||
+    typeof process.getgid !== 'function'
+  ) {
+    return false
+  }
+  const uid = process.getuid()
+  const gid = process.getgid()
+  if (uid === 0) {
+    return false
+  }
+  const found = await exec.getExecOutput(
+    'find',
+    ['-P', repositoryPath, '-xdev', '!', '-user', `${uid}`, '-print', '-quit'],
+    {ignoreReturnCode: true, silent: true}
+  )
+  const foreign = found.stdout.trim()
+  if (!foreign) {
+    return false
+  }
+  const owner = `${uid}:${gid}`
+  const chown = await exec.getExecOutput(
+    'sudo',
+    ['-n', 'chown', '-R', '--no-dereference', owner, repositoryPath],
+    {ignoreReturnCode: true, silent: true}
+  )
+  if (chown.exitCode !== 0) {
+    core.warning(
+      `'${foreign}' belongs to another user, and its ownership could not be returned to ${owner}: ${chown.stderr.trim()}`
+    )
+    return false
+  }
+  core.info(
+    `Returned the entries of '${repositoryPath}' to ${owner}: '${foreign}' and others belonged to another user, as a job that ran as that user and never reached its last step leaves them`
+  )
+  return true
 }
 
 /**

@@ -1169,10 +1169,12 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.prepareExistingDirectory = prepareExistingDirectory;
 exports.removeDirectoryContents = removeDirectoryContents;
+exports.restoreOwnership = restoreOwnership;
 exports.removeAbandonedLockFiles = removeAbandonedLockFiles;
 exports.findLockFiles = findLockFiles;
 const assert = __importStar(__nccwpck_require__(9491));
 const core = __importStar(__nccwpck_require__(2186));
+const exec = __importStar(__nccwpck_require__(1514));
 const fs = __importStar(__nccwpck_require__(7147));
 const fsHelper = __importStar(__nccwpck_require__(7219));
 const io = __importStar(__nccwpck_require__(7436));
@@ -1233,7 +1235,11 @@ function prepareExistingDirectory(git, repositoryPath, repositoryUrl, clean, ref
                 // Clean
                 if (clean) {
                     core.startGroup('Cleaning the repository');
-                    if (!(yield git.tryClean())) {
+                    let cleaned = yield git.tryClean();
+                    if (!cleaned && (yield restoreOwnership(repositoryPath))) {
+                        cleaned = yield git.tryClean();
+                    }
+                    if (!cleaned) {
                         core.debug(`The clean command failed. This might be caused by: 1) path too long, 2) permission issue, or 3) file in use. For further investigation, manually run 'git clean -ffdx' on the directory '${repositoryPath}'.`);
                         remove = true;
                     }
@@ -1263,9 +1269,69 @@ function prepareExistingDirectory(git, repositoryPath, repositoryUrl, clean, ref
 function removeDirectoryContents(repositoryPath) {
     return __awaiter(this, void 0, void 0, function* () {
         core.info(`Deleting the contents of '${repositoryPath}'`);
+        try {
+            yield removeEntries(repositoryPath);
+        }
+        catch (error) {
+            if (!(yield restoreOwnership(repositoryPath))) {
+                throw error;
+            }
+            yield removeEntries(repositoryPath);
+        }
+    });
+}
+function removeEntries(repositoryPath) {
+    return __awaiter(this, void 0, void 0, function* () {
         for (const file of yield fs.promises.readdir(repositoryPath)) {
             yield io.rmRF(path.join(repositoryPath, file));
         }
+    });
+}
+/**
+ * Returns to the job's user every entry under `repositoryPath` that another
+ * user owns, and answers whether it did.
+ *
+ * A runner that keeps its work directory between jobs gives the next job
+ * whatever the last one left there. A job that runs in a container runs as
+ * the container's user, root unless the image names another, and the files
+ * it writes into the work directory stay that user's. Such a job returns
+ * them to the runner's user as its last step, and a job that never reaches
+ * that step (the runner lost, the job stopped at its time limit) leaves
+ * them: the next job's user can remove no entry inside a directory another
+ * user owns, so the clean fails and so does the removal of the directory's
+ * contents, and every job the runner takes fails at its checkout.
+ *
+ * The entries go back through `sudo -n chown`, which needs no password on
+ * the runners that keep their work directory. A job running as root, a host
+ * without user IDs, a directory holding no entry of another user and a
+ * `sudo` that refuses each answer false, the last with a warning naming the
+ * entry found.
+ */
+function restoreOwnership(repositoryPath) {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (process.platform === 'win32' ||
+            typeof process.getuid !== 'function' ||
+            typeof process.getgid !== 'function') {
+            return false;
+        }
+        const uid = process.getuid();
+        const gid = process.getgid();
+        if (uid === 0) {
+            return false;
+        }
+        const found = yield exec.getExecOutput('find', ['-P', repositoryPath, '-xdev', '!', '-user', `${uid}`, '-print', '-quit'], { ignoreReturnCode: true, silent: true });
+        const foreign = found.stdout.trim();
+        if (!foreign) {
+            return false;
+        }
+        const owner = `${uid}:${gid}`;
+        const chown = yield exec.getExecOutput('sudo', ['-n', 'chown', '-R', '--no-dereference', owner, repositoryPath], { ignoreReturnCode: true, silent: true });
+        if (chown.exitCode !== 0) {
+            core.warning(`'${foreign}' belongs to another user, and its ownership could not be returned to ${owner}: ${chown.stderr.trim()}`);
+            return false;
+        }
+        core.info(`Returned the entries of '${repositoryPath}' to ${owner}: '${foreign}' and others belonged to another user, as a job that ran as that user and never reached its last step leaves them`);
+        return true;
     });
 }
 /**
