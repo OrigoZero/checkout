@@ -1,4 +1,5 @@
 import * as core from '@actions/core'
+import * as exec from '@actions/exec'
 import * as fs from 'fs'
 import * as gitDirectoryHelper from '../lib/git-directory-helper'
 import * as io from '@actions/io'
@@ -12,6 +13,7 @@ let repositoryUrl: string
 let clean: boolean
 let ref: string
 let git: IGitCommandManager
+const unremovable: string[] = []
 
 describe('git-directory-helper tests', () => {
   beforeAll(async () => {
@@ -27,9 +29,14 @@ describe('git-directory-helper tests', () => {
     jest.spyOn(core, 'debug').mockImplementation(jest.fn())
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     // Unregister mocks
     jest.restoreAllMocks()
+    // Give back what a test left unremovable, so a failed test does not keep
+    // the next run from clearing the workspace.
+    for (const directory of unremovable.splice(0)) {
+      await fs.promises.chmod(directory, 0o755).catch(() => undefined)
+    }
   })
 
   const cleansWhenCleanTrue = 'cleans when clean true'
@@ -153,6 +160,168 @@ describe('git-directory-helper tests', () => {
     expect(git.tryClean).toHaveBeenCalled()
     expect(core.warning).toHaveBeenCalled()
     expect(git.tryReset).not.toHaveBeenCalled()
+  })
+
+  // OrigoZero/zero#30307: a container job running as root stopped at its
+  // time limit before its last step returned the work directory to the
+  // runner's user, and the next job's clean could not remove the files it
+  // left under `.builtin-pulls/`. The clean succeeds once their ownership is
+  // back, and the repository is kept.
+  const restoresOwnershipWhenCleanFails =
+    'restores ownership and keeps the repository when the clean meets entries of another user'
+  it(restoresOwnershipWhenCleanFails, async () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) {
+      return
+    }
+    // Arrange
+    await setup(restoresOwnershipWhenCleanFails)
+    const pulls = path.join(
+      repositoryPath,
+      '.builtin-pulls',
+      '01M57A5DRPW71XR0J9HG6TD7VX'
+    )
+    const foreign = await leaveUnremovable(
+      pulls,
+      path.join('globals.module', 'init.luau')
+    )
+    const mockTryClean = git.tryClean as jest.Mock<any, any>
+    mockTryClean.mockImplementation(async () => {
+      // git clean fails while any entry it removes stays.
+      try {
+        await io.rmRF(path.join(repositoryPath, '.builtin-pulls'))
+        return true
+      } catch {
+        return false
+      }
+    })
+    const calls = mockOwnershipReturn(foreign)
+
+    // Act
+    await gitDirectoryHelper.prepareExistingDirectory(
+      git,
+      repositoryPath,
+      repositoryUrl,
+      clean,
+      ref
+    )
+
+    // Assert
+    expect(calls).toEqual([
+      [
+        'find',
+        [
+          '-P',
+          repositoryPath,
+          '-xdev',
+          '!',
+          '-user',
+          `${process.getuid?.()}`,
+          '-print',
+          '-quit'
+        ]
+      ],
+      [
+        'sudo',
+        [
+          '-n',
+          'chown',
+          '-R',
+          '--no-dereference',
+          `${process.getuid?.()}:${process.getgid?.()}`,
+          repositoryPath
+        ]
+      ]
+    ])
+    const files = await fs.promises.readdir(repositoryPath)
+    expect(files.sort()).toEqual(['.git'])
+    expect(git.tryClean).toHaveBeenCalledTimes(2)
+    expect(git.tryReset).toHaveBeenCalled()
+    expect(core.warning).not.toHaveBeenCalled()
+  })
+
+  // OrigoZero/zero#26199: a container job running as root lost its runner
+  // part way, so it never returned the work directory to the runner's user,
+  // and the next job's removal of the directory's contents failed on
+  // `rmdir crates/zero_renderer/data/cache`. The removal succeeds once their
+  // ownership is back.
+  const restoresOwnershipWhenRemovalFails =
+    'restores ownership and removes the contents when the removal meets entries of another user'
+  it(restoresOwnershipWhenRemovalFails, async () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) {
+      return
+    }
+    // Arrange
+    await setup(restoresOwnershipWhenRemovalFails)
+    await fs.promises.writeFile(path.join(repositoryPath, 'my-file'), '')
+    const foreign = await leaveUnremovable(
+      path.join(repositoryPath, 'crates', 'zero_renderer', 'data', 'cache'),
+      'pipeline.bin'
+    )
+    const calls = mockOwnershipReturn(foreign)
+
+    // Act
+    await gitDirectoryHelper.removeDirectoryContents(repositoryPath)
+
+    // Assert
+    expect(calls.map(([command]) => command)).toEqual(['find', 'sudo'])
+    const files = await fs.promises.readdir(repositoryPath)
+    expect(files).toHaveLength(0)
+  })
+
+  const keepsTheFailureWhenOwnershipCannotBeReturned =
+    'fails naming the entry when its ownership cannot be returned'
+  it(keepsTheFailureWhenOwnershipCannotBeReturned, async () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) {
+      return
+    }
+    // Arrange
+    await setup(keepsTheFailureWhenOwnershipCannotBeReturned)
+    const foreign = await leaveUnremovable(
+      path.join(repositoryPath, 'luau-native-build'),
+      'libLuau.VM.a'
+    )
+    jest
+      .spyOn(exec, 'getExecOutput')
+      .mockImplementation(async (command: string) =>
+        command === 'find'
+          ? {exitCode: 0, stdout: `${foreign}\n`, stderr: ''}
+          : {exitCode: 1, stdout: '', stderr: 'sudo: a password is required'}
+      )
+
+    // Act
+    let failure: unknown
+    try {
+      await gitDirectoryHelper.removeDirectoryContents(repositoryPath)
+    } catch (error) {
+      failure = error
+    }
+
+    // Assert
+    expect(String(failure)).toMatch(/EACCES/)
+    expect(core.warning).toHaveBeenCalledWith(
+      expect.stringContaining(`'${foreign}' belongs to another user`)
+    )
+  })
+
+  const doesNotRestoreOwnershipOfItsOwnEntries =
+    "returns no ownership when every entry is the job user's"
+  it(doesNotRestoreOwnershipOfItsOwnEntries, async () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) {
+      return
+    }
+    // Arrange
+    await setup(doesNotRestoreOwnershipOfItsOwnEntries)
+    await fs.promises.writeFile(path.join(repositoryPath, 'my-file'), '')
+    const getExecOutput = jest.spyOn(exec, 'getExecOutput')
+
+    // Act
+    const restored = await gitDirectoryHelper.restoreOwnership(repositoryPath)
+
+    // Assert
+    expect(restored).toBe(false)
+    expect(getExecOutput.mock.calls.map(([command]) => command)).toEqual([
+      'find'
+    ])
   })
 
   const removesContentsWhenDifferentRepositoryUrl =
@@ -672,4 +841,42 @@ async function setup(testName: string): Promise<void> {
     }),
     version: jest.fn()
   }
+}
+
+/**
+ * Writes `file` under `directory` and takes the write permission off
+ * `directory`, so the test's user can remove neither, the way a directory
+ * another user owns stands to it. Returns `directory`.
+ */
+async function leaveUnremovable(
+  directory: string,
+  file: string
+): Promise<string> {
+  await fs.promises.mkdir(path.dirname(path.join(directory, file)), {
+    recursive: true
+  })
+  await fs.promises.writeFile(path.join(directory, file), '')
+  await fs.promises.chmod(directory, 0o555)
+  unremovable.push(directory)
+  return directory
+}
+
+/**
+ * Answers the ownership check with `foreign` and the `sudo chown` by giving
+ * `foreign` its write permission back, which is what the returned ownership
+ * gives the job's user. Returns the calls made.
+ */
+function mockOwnershipReturn(foreign: string): [string, string[]][] {
+  const calls: [string, string[]][] = []
+  jest
+    .spyOn(exec, 'getExecOutput')
+    .mockImplementation(async (command: string, args?: string[]) => {
+      calls.push([command, args || []])
+      if (command === 'find') {
+        return {exitCode: 0, stdout: `${foreign}\n`, stderr: ''}
+      }
+      await fs.promises.chmod(foreign, 0o755)
+      return {exitCode: 0, stdout: '', stderr: ''}
+    })
+  return calls
 }
