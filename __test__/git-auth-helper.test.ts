@@ -1034,6 +1034,7 @@ async function setup(testName: string): Promise<void> {
     fetch: jest.fn(),
     getDefaultBranch: jest.fn(),
     getWorkingDirectory: jest.fn(() => workspace),
+    indexEntries: jest.fn(async () => []),
     init: jest.fn(),
     isDetached: jest.fn(),
     lfsFetch: jest.fn(),
@@ -1055,6 +1056,7 @@ async function setup(testName: string): Promise<void> {
     }),
     submoduleUpdate: jest.fn(),
     tagExists: jest.fn(),
+    treeEntries: jest.fn(async () => []),
     tryClean: jest.fn(),
     tryConfigUnset: jest.fn(
       async (key: string, globalConfig?: boolean): Promise<boolean> => {

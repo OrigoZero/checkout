@@ -362,6 +362,58 @@ async function fetchAndCheckout(
   core.startGroup('Checking out the ref')
   await git.checkout(checkoutInfo.ref, checkoutInfo.startPoint)
   core.endGroup()
+
+  core.startGroup('Verifying the index holds the checked out tree')
+  await verifyIndexHoldsHead(git)
+  core.endGroup()
+}
+
+/** How many paths an error names of a list of index entries. */
+const NAMED_PATHS = 10
+
+/**
+ * Throws when the index holds other entries than the tree HEAD names. Git
+ * takes a directory's entries as matching a tree whenever the index's
+ * cache-tree records that tree for the directory, so an index kept from an
+ * earlier job whose entries under such a directory were lost or point at
+ * other bytes passes `git status`, `git clean`, `git reset --hard` and
+ * `git checkout --force` as it is: the work tree then lacks files the commit
+ * holds, or holds other bytes at their paths, and nothing reports it. The
+ * listings compared here read the index's entries and the commit's trees
+ * themselves.
+ */
+async function verifyIndexHoldsHead(git: IGitCommandManager): Promise<void> {
+  const index = await git.indexEntries()
+  const tree = await git.treeEntries('HEAD')
+  const inIndex = new Set(index)
+  const inTree = new Set(tree)
+  const lacking = tree.filter(entry => !inIndex.has(entry))
+  const other = index.filter(entry => !inTree.has(entry))
+  if (lacking.length === 0 && other.length === 0) {
+    core.info(`The index holds the ${tree.length} entries of HEAD's tree`)
+    return
+  }
+  const named = (entries: string[]): string => {
+    const paths = entries
+      .slice(0, NAMED_PATHS)
+      .map(entry => entry.substring(entry.indexOf('\t') + 1))
+    const more = entries.length - paths.length
+    return paths.join(', ') + (more > 0 ? ` and ${more} more` : '')
+  }
+  const parts: string[] = []
+  if (lacking.length > 0) {
+    parts.push(
+      `it lacks ${lacking.length} entries of HEAD's tree (${named(lacking)})`
+    )
+  }
+  if (other.length > 0) {
+    parts.push(
+      `it holds ${other.length} entries HEAD's tree does not (${named(other)})`
+    )
+  }
+  throw new Error(
+    `The index does not hold the tree HEAD names after the checkout: ${parts.join('; ')}`
+  )
 }
 
 async function getGitCommandManager(

@@ -115,6 +115,79 @@ describe('git-source-provider tests', () => {
     gitTestTimeout
   )
 
+  const indexLacksAnEntryItsCacheTreeCounts =
+    'recreates a kept repository whose index lacks an entry its cache-tree still counts (OrigoZero/zero#35444)'
+  it(
+    indexLacksAnEntryItsCacheTreeCounts,
+    async () => {
+      await setup(indexLacksAnEntryItsCacheTreeCounts)
+      const first = await commit({
+        'dir-a/a.txt': 'a, first\n',
+        'dir-b/b.txt': uniqueText('b'),
+        'dir-b/c.txt': uniqueText('c'),
+        'dir-c.meta': uniqueText('dir-c.meta'),
+        'dir-c/d.txt': uniqueText('d')
+      })
+      await gitSourceProvider.getSource(settingsFor(first, undefined))
+
+      // The index loses dir-b/b.txt's entry and the file leaves the work
+      // tree, while the cache-tree still states dir-b as the tree HEAD names
+      // and still counts two entries in it, so it takes in dir-c.meta, the
+      // entry that follows. git status reports dir-c.meta deleted and says
+      // nothing of dir-b/b.txt, and git clean, git reset --hard and git
+      // checkout --force trust the cache-tree and leave the file absent.
+      dropIndexEntry(repositoryPath, 'dir-b/b.txt')
+      fs.unlinkSync(path.join(repositoryPath, 'dir-b', 'b.txt'))
+      expect(git(repositoryPath, 'status', '--porcelain')).not.toContain(
+        'dir-b/b.txt'
+      )
+      expect(git(repositoryPath, 'ls-files', 'dir-b')).toBe('dir-b/c.txt')
+
+      // The next job checks out a new commit that leaves dir-b as it was.
+      const second = await commit({'dir-a/a.txt': 'a, second\n'})
+      await gitSourceProvider.getSource(settingsFor(second, undefined))
+
+      await expectCheckedOut(second)
+      expect(git(repositoryPath, 'ls-files', 'dir-b')).toBe(
+        'dir-b/b.txt\ndir-b/c.txt'
+      )
+    },
+    gitTestTimeout
+  )
+
+  const indexNamesOtherBytesUnderItsCacheTree =
+    'recreates a kept repository whose index names other bytes than HEAD under a cache-tree that says the directory matches HEAD (OrigoZero/zero#35444)'
+  it(
+    indexNamesOtherBytesUnderItsCacheTree,
+    async () => {
+      await setup(indexNamesOtherBytesUnderItsCacheTree)
+      const first = await commit({
+        'dir-a/a.txt': 'a, first\n',
+        'dir-b/b.txt': uniqueText('b'),
+        'dir-b/c.txt': uniqueText('c')
+      })
+      await gitSourceProvider.getSource(settingsFor(first, undefined))
+
+      // dir-b/b.txt's entry names c.txt's blob, the file holds c.txt's bytes
+      // and the entry's stat data is the file's, while the cache-tree still
+      // states dir-b as the tree HEAD names: git status, git reset --hard and
+      // git checkout --force trust the cache-tree and the stat data, report
+      // nothing and leave c.txt's bytes at dir-b/b.txt.
+      pointIndexEntryAt(repositoryPath, 'dir-b/b.txt', 'dir-b/c.txt')
+      expect(git(repositoryPath, 'status', '--porcelain')).toBe('')
+      expect(
+        git(repositoryPath, 'ls-files', '--stage', 'dir-b/b.txt')
+      ).toContain(git(repositoryPath, 'rev-parse', `${first}:dir-b/c.txt`))
+
+      // The next job checks out a new commit that leaves dir-b as it was.
+      const second = await commit({'dir-a/a.txt': 'a, second\n'})
+      await gitSourceProvider.getSource(settingsFor(second, undefined))
+
+      await expectCheckedOut(second)
+    },
+    gitTestTimeout
+  )
+
   const failsOnceInAFreshDirectory =
     'reports a failed checkout in a fresh directory without recreating it'
   it(
@@ -287,6 +360,101 @@ function flipIndexEntryObjectName(repository: string, blob: string): string {
   crypto.createHash('sha1').update(body).digest().copy(bytes, body.length)
   fs.writeFileSync(indexPath, bytes)
   return bytes.subarray(at, at + 20).toString('hex')
+}
+
+/**
+ * Removes the entry for `file` from the repository's index (version 2 or 3)
+ * and keeps the index's extensions as they are, so the cache-tree still
+ * states the trees HEAD names, with the entry counts it held before. Writes
+ * the index's trailing checksum over the changed bytes. Expects the index to
+ * open its extensions with the cache-tree, which the checkout writes.
+ */
+function dropIndexEntry(repository: string, file: string): void {
+  const indexPath = path.join(repository, '.git', 'index')
+  const bytes = fs.readFileSync(indexPath)
+  const body = bytes.subarray(0, bytes.length - 20)
+  expect(body.toString('latin1', 0, 4)).toBe('DIRC')
+  expect([2, 3]).toContain(body.readUInt32BE(4))
+  const count = body.readUInt32BE(8)
+  const kept: Buffer[] = []
+  let at = 12
+  for (let i = 0; i < count; i++) {
+    const flags = body.readUInt16BE(at + 60)
+    const nameStart = at + 62 + (flags & 0x4000 ? 2 : 0)
+    const nameEnd = body.indexOf(0, nameStart)
+    const next = at + ((nameEnd - at + 8) & ~7)
+    if (body.toString('utf8', nameStart, nameEnd) !== file) {
+      kept.push(body.subarray(at, next))
+    }
+    at = next
+  }
+  expect(kept.length).toBe(count - 1)
+  expect(body.toString('latin1', at, at + 4)).toBe('TREE')
+
+  const header = Buffer.from(body.subarray(0, 12))
+  header.writeUInt32BE(count - 1, 8)
+  const written = Buffer.concat([header, ...kept, body.subarray(at)])
+  fs.writeFileSync(
+    indexPath,
+    Buffer.concat([written, crypto.createHash('sha1').update(written).digest()])
+  )
+}
+
+/**
+ * Points the index entry for `file` at the blob the entry for `other` names
+ * and writes that blob's bytes to `file`, with the entry's stat data set to
+ * the file's, so a stat check finds the file as the index states it. The
+ * cache-tree is kept as it was, and the index's trailing checksum is written
+ * over the changed bytes.
+ */
+function pointIndexEntryAt(
+  repository: string,
+  file: string,
+  other: string
+): void {
+  const filePath = path.join(repository, file)
+  fs.copyFileSync(path.join(repository, other), filePath)
+  // Older than the index, so git takes the stat data at its word.
+  const past = new Date(Date.now() - 60000)
+  fs.utimesSync(filePath, past, past)
+  const stat = fs.statSync(filePath, {bigint: true})
+
+  const indexPath = path.join(repository, '.git', 'index')
+  const bytes = fs.readFileSync(indexPath)
+  const body = bytes.subarray(0, bytes.length - 20)
+  expect(body.toString('latin1', 0, 4)).toBe('DIRC')
+  expect([2, 3]).toContain(body.readUInt32BE(4))
+  const entries = new Map<string, number>()
+  let at = 12
+  for (let i = 0; i < body.readUInt32BE(8); i++) {
+    const flags = body.readUInt16BE(at + 60)
+    const nameStart = at + 62 + (flags & 0x4000 ? 2 : 0)
+    const nameEnd = body.indexOf(0, nameStart)
+    entries.set(body.toString('utf8', nameStart, nameEnd), at)
+    at = at + ((nameEnd - at + 8) & ~7)
+  }
+  expect(body.toString('latin1', at, at + 4)).toBe('TREE')
+  const entry = entries.get(file) as number
+  const source = entries.get(other) as number
+  expect(entry).toBeDefined()
+  expect(source).toBeDefined()
+
+  const billion = BigInt(1000000000)
+  const u32 = (value: bigint): number => Number(value & BigInt(0xffffffff))
+  const ns = (value: bigint): number => Number(value % billion)
+  const sec = (value: bigint): number => u32(value / billion)
+  body.writeUInt32BE(sec(stat.ctimeNs), entry)
+  body.writeUInt32BE(ns(stat.ctimeNs), entry + 4)
+  body.writeUInt32BE(sec(stat.mtimeNs), entry + 8)
+  body.writeUInt32BE(ns(stat.mtimeNs), entry + 12)
+  body.writeUInt32BE(u32(stat.dev), entry + 16)
+  body.writeUInt32BE(u32(stat.ino), entry + 20)
+  body.writeUInt32BE(u32(stat.uid), entry + 28)
+  body.writeUInt32BE(u32(stat.gid), entry + 32)
+  body.writeUInt32BE(u32(stat.size), entry + 36)
+  body.copy(body, entry + 40, source + 40, source + 60)
+  crypto.createHash('sha1').update(body).digest().copy(bytes, body.length)
+  fs.writeFileSync(indexPath, bytes)
 }
 
 /**

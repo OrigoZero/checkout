@@ -43,6 +43,7 @@ export interface IGitCommandManager {
   getDefaultBranch(repositoryUrl: string): Promise<string>
   getSubmoduleConfigPaths(recursive: boolean): Promise<string[]>
   getWorkingDirectory(): string
+  indexEntries(): Promise<string[]>
   init(): Promise<void>
   isDetached(): Promise<boolean>
   lfsFetch(ref: string): Promise<void>
@@ -58,6 +59,7 @@ export interface IGitCommandManager {
   submoduleUpdate(fetchDepth: number, recursive: boolean): Promise<void>
   submoduleStatus(): Promise<boolean>
   tagExists(pattern: string): Promise<boolean>
+  treeEntries(treeish: string): Promise<string[]>
   tryClean(): Promise<boolean>
   tryConfigUnset(configKey: string, globalConfig?: boolean): Promise<boolean>
   tryConfigUnsetValue(
@@ -359,6 +361,19 @@ class GitCommandManager {
     return this.workingDirectory
   }
 
+  /**
+   * Every entry of the index, one `<mode> <object>\t<path>` line each, read
+   * from the entries themselves rather than the cache-tree.
+   */
+  async indexEntries(): Promise<string[]> {
+    const lines = await this.execGitNulTerminated(['ls-files', '--stage', '-z'])
+    return lines.map(line => {
+      const tab = line.indexOf('\t')
+      const [mode, object] = line.substring(0, tab).split(' ')
+      return `${mode} ${object}${line.substring(tab)}`
+    })
+  }
+
   async init(): Promise<void> {
     await this.execGit(['init', this.workingDirectory])
   }
@@ -464,6 +479,25 @@ class GitCommandManager {
   async tagExists(pattern: string): Promise<boolean> {
     const output = await this.execGit(['tag', '--list', pattern])
     return !!output.stdout.trim()
+  }
+
+  /**
+   * Every file and submodule the tree `treeish` names, recursively, one line
+   * each as `indexEntries` states an entry.
+   */
+  async treeEntries(treeish: string): Promise<string[]> {
+    const lines = await this.execGitNulTerminated([
+      'ls-tree',
+      '-r',
+      '--full-tree',
+      '-z',
+      treeish
+    ])
+    return lines.map(line => {
+      const tab = line.indexOf('\t')
+      const [mode, , object] = line.substring(0, tab).split(' ')
+      return `${mode} ${object}${line.substring(tab)}`
+    })
   }
 
   async tryClean(): Promise<boolean> {
@@ -602,6 +636,24 @@ class GitCommandManager {
       doSparseCheckout
     )
     return result
+  }
+
+  /**
+   * The NUL-terminated records a git command prints, decoded as UTF-8 once
+   * the whole output is read, so no record is split across a chunk boundary
+   * of the pipe. The output is not echoed to the log.
+   */
+  private async execGitNulTerminated(args: string[]): Promise<string[]> {
+    const chunks: Buffer[] = []
+    await this.execGit(args, false, true, {
+      stdout: (data: Buffer) => {
+        chunks.push(data)
+      }
+    })
+    return Buffer.concat(chunks)
+      .toString('utf8')
+      .split('\0')
+      .filter(record => record.length > 0)
   }
 
   private async execGit(
