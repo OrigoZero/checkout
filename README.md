@@ -96,6 +96,19 @@ Please refer to the [release page](https://github.com/actions/checkout/releases/
     # Default: true
     clean: ''
 
+    # The most pack files the `.git` of a repository kept from an earlier job may
+    # hold, its submodules' stores included. A runner that keeps its work directory
+    # keeps the repository, every fetch adds a pack to it, and automatic garbage
+    # collection is off; a repository holding more is recreated before the fetch.
+    # Default: 100
+    kept-repository-max-packs: ''
+
+    # The most mebibytes the `.git` of a repository kept from an earlier job may hold,
+    # its submodules' stores included; a repository holding more is recreated before
+    # the fetch.
+    # Default: 4096
+    kept-repository-max-mib: ''
+
     # Partially clone against a given filter. Overrides sparse-checkout if set.
     # Default: null
     filter: ''

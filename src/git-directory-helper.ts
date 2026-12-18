@@ -7,12 +7,25 @@ import * as io from '@actions/io'
 import * as path from 'path'
 import {IGitCommandManager} from './git-command-manager'
 
+/**
+ * How much the `.git` of a repository kept from an earlier job holds before
+ * the checkout recreates the repository.
+ */
+export interface KeptRepositoryBounds {
+  /** The most pack files, the submodules' stores included. */
+  maxPacks: number
+
+  /** The most mebibytes, the submodules' stores included. */
+  maxMiB: number
+}
+
 export async function prepareExistingDirectory(
   git: IGitCommandManager | undefined,
   repositoryPath: string,
   repositoryUrl: string,
   clean: boolean,
-  ref: string
+  ref: string,
+  bounds: KeptRepositoryBounds
 ): Promise<void> {
   assert.ok(repositoryPath, 'Expected repositoryPath to be defined')
   assert.ok(repositoryUrl, 'Expected repositoryUrl to be defined')
@@ -29,6 +42,8 @@ export async function prepareExistingDirectory(
     !fsHelper.directoryExistsSync(path.join(repositoryPath, '.git')) ||
     repositoryUrl !== (await git.tryGetFetchUrl())
   ) {
+    remove = true
+  } else if (passesBounds(repositoryPath, bounds)) {
     remove = true
   } else {
     await removeAbandonedLockFiles(repositoryPath)
@@ -109,6 +124,98 @@ export async function prepareExistingDirectory(
   if (remove) {
     await removeDirectoryContents(repositoryPath)
   }
+}
+
+/**
+ * What the `.git` of a repository holds: its pack files, and the bytes of
+ * every file in it, the submodules' stores under `.git/modules` included.
+ */
+export interface GitDirectoryFootprint {
+  packs: number
+  bytes: number
+}
+
+/**
+ * Answers whether the `.git` of the repository kept at `repositoryPath`
+ * holds more than `bounds` allows, and states what it holds when it does.
+ *
+ * A runner that keeps its work directory keeps the repository's object store
+ * with it, and every fetch a job runs there adds to it: the checkout's own
+ * fetch adds a pack holding the whole tree of a shallow commit, a later step's
+ * fetch of more history or of tags adds another, an interrupted fetch leaves
+ * its `tmp_pack_*` file, a partial clone adds a pack for each object it
+ * fetches as a command reads it, and the refs and reflog entries each job
+ * leaves keep every earlier commit's objects reachable. The checkout turns
+ * off git's automatic garbage collection, so the store grows with every job.
+ * A store past the bounds is recreated: a fresh repository holds what this
+ * job's fetch brings and nothing an earlier job left.
+ *
+ * A live git process running in the repository keeps the repository as it
+ * is, with a warning naming the process, since recreating it would delete the
+ * store from under that process.
+ */
+export function passesBounds(
+  repositoryPath: string,
+  bounds: KeptRepositoryBounds
+): boolean {
+  const footprint = measureGitDirectory(path.join(repositoryPath, '.git'))
+  const mib = footprint.bytes / (1024 * 1024)
+  const past: string[] = []
+  if (footprint.packs > bounds.maxPacks) {
+    past.push(`more than ${bounds.maxPacks} packs`)
+  }
+  if (mib > bounds.maxMiB) {
+    past.push(`more than ${bounds.maxMiB} MiB`)
+  }
+  if (past.length === 0) {
+    return false
+  }
+  const held = `The repository kept from an earlier job holds ${footprint.packs} packs and ${mib.toFixed(1)} MiB in its .git, ${past.join(' and ')}`
+  const gitProcess = findGitProcessIn(repositoryPath)
+  if (gitProcess) {
+    core.warning(
+      `${held}. ${gitProcess} runs in it, so the checkout keeps the repository as it is.`
+    )
+    return false
+  }
+  core.info(`${held}. The repository will be recreated.`)
+  return true
+}
+
+/**
+ * Counts the pack files under `gitDir` and the bytes of every file there,
+ * without following a symbolic link. A store can hold tens of thousands of
+ * files, so the directory is read synchronously, as one awaited read per
+ * file costs a round trip through the thread pool.
+ */
+export function measureGitDirectory(gitDir: string): GitDirectoryFootprint {
+  const footprint: GitDirectoryFootprint = {packs: 0, bytes: 0}
+  const pending: string[] = [gitDir]
+  while (pending.length > 0) {
+    const dir = pending.pop() as string
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, {withFileTypes: true})
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      const entryPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        pending.push(entryPath)
+        continue
+      }
+      try {
+        footprint.bytes += fs.lstatSync(entryPath).size
+      } catch {
+        continue
+      }
+      if (entry.isFile() && entry.name.endsWith('.pack')) {
+        footprint.packs++
+      }
+    }
+  }
+  return footprint
 }
 
 /**
@@ -291,37 +398,19 @@ function findLockHolders(
   repositoryPath: string
 ): Map<string, string> {
   const holders = new Map<string, string>()
-  let pids: string[]
-  try {
-    pids = fs
-      .readdirSync('/proc')
-      .filter(name => /^[0-9]+$/.test(name) && name !== `${process.pid}`)
-  } catch {
+  const pids = readPids()
+  if (pids === undefined) {
     return holders
   }
-  // The kernel names an open file and a working directory by its real path.
-  const repository = realPathOf(repositoryPath)
-  for (const pid of pids) {
-    const procDir = path.join('/proc', pid)
-    const name = readProcName(procDir)
-    if (name !== 'git' && !name.startsWith('git-')) {
-      continue
+  const inRepository = findGitProcessIn(repositoryPath, pids)
+  if (inRepository) {
+    for (const lockPath of lockPaths) {
+      holders.set(lockPath, `${inRepository}, running in the repository`)
     }
-    const cwd = readLink(path.join(procDir, 'cwd'))
-    if (
-      cwd !== undefined &&
-      (cwd === repository || cwd.startsWith(`${repository}${path.sep}`))
-    ) {
-      for (const lockPath of lockPaths) {
-        holders.set(
-          lockPath,
-          `process ${pid} (${name}), running in the repository`
-        )
-      }
-      return holders
-    }
+    return holders
   }
   const wanted = new Map<string, string>()
+  // The kernel names an open file by its real path.
   for (const lockPath of lockPaths) {
     wanted.set(realPathOf(lockPath), lockPath)
   }
@@ -343,6 +432,48 @@ function findLockHolders(
     }
   }
   return holders
+}
+
+/** The ids of every process but this one, or undefined without /proc. */
+function readPids(): string[] | undefined {
+  try {
+    return fs
+      .readdirSync('/proc')
+      .filter(name => /^[0-9]+$/.test(name) && name !== `${process.pid}`)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * A live git process whose working directory is inside `repositoryPath`,
+ * described as `process <pid> (<name>)`, or undefined when none runs there
+ * or the host has no /proc.
+ */
+export function findGitProcessIn(
+  repositoryPath: string,
+  pids: string[] | undefined = readPids()
+): string | undefined {
+  if (pids === undefined) {
+    return undefined
+  }
+  // The kernel names a working directory by its real path.
+  const repository = realPathOf(repositoryPath)
+  for (const pid of pids) {
+    const procDir = path.join('/proc', pid)
+    const name = readProcName(procDir)
+    if (name !== 'git' && !name.startsWith('git-')) {
+      continue
+    }
+    const cwd = readLink(path.join(procDir, 'cwd'))
+    if (
+      cwd !== undefined &&
+      (cwd === repository || cwd.startsWith(`${repository}${path.sep}`))
+    ) {
+      return `process ${pid} (${name})`
+    }
+  }
+  return undefined
 }
 
 /** A process's command name, or `unknown` once it has ended. */

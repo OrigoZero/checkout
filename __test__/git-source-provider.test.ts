@@ -188,6 +188,80 @@ describe('git-source-provider tests', () => {
     gitTestTimeout
   )
 
+  const packsStayWithinTheBound =
+    'keeps the packs of a kept repository within its bound across jobs (OrigoZero/zero#35814)'
+  it(
+    packsStayWithinTheBound,
+    async () => {
+      // Every job checks out a new commit, and its fetch writes a pack.
+      await setup(packsStayWithinTheBound)
+      const maxPacks = 3
+      const packs: number[] = []
+      for (let job = 0; job < 8; job++) {
+        const sha = await commit(jobFiles(job, 512))
+        await gitSourceProvider.getSource({
+          ...settingsFor(sha, undefined),
+          keptRepositoryMaxPacks: maxPacks,
+          keptRepositoryMaxMiB: 1024
+        })
+        expect(git(repositoryPath, 'rev-parse', 'HEAD')).toBe(sha)
+        expect(git(repositoryPath, 'status', '--porcelain')).toBe('')
+        packs.push(gitDirectoryFootprint(repositoryPath).packs)
+      }
+
+      // The fetches wrote a pack each; past the bound, the next job starts
+      // from a fresh repository.
+      expect(packs[0]).toBe(1)
+      for (const count of packs) {
+        expect(count).toBeLessThanOrEqual(maxPacks + 1)
+      }
+      expect(core.info).toHaveBeenCalledWith(
+        expect.stringMatching(/holds \d+ packs .* more than 3/)
+      )
+    },
+    gitTestTimeout
+  )
+
+  const bytesStayWithinTheBound =
+    'keeps the bytes of a kept repository within its bound across jobs (OrigoZero/zero#35759)'
+  it(
+    bytesStayWithinTheBound,
+    async () => {
+      // Every job checks out a new commit whose files are new, so its fetch
+      // brings about half a MiB, and git keeps every byte of each.
+      await setup(bytesStayWithinTheBound)
+      const maxMiB = 2
+      const bytes: number[] = []
+      const added: number[] = []
+      for (let job = 0; job < 8; job++) {
+        const sha = await commit(jobFiles(job, 8192))
+        const before = gitDirectoryFootprint(repositoryPath).bytes
+        await gitSourceProvider.getSource({
+          ...settingsFor(sha, undefined),
+          keptRepositoryMaxPacks: 1000,
+          keptRepositoryMaxMiB: maxMiB
+        })
+        expect(git(repositoryPath, 'rev-parse', 'HEAD')).toBe(sha)
+        expect(git(repositoryPath, 'status', '--porcelain')).toBe('')
+        const after = gitDirectoryFootprint(repositoryPath).bytes
+        bytes.push(after)
+        added.push(Math.max(0, after - before))
+      }
+
+      // A job adds at most one fetch to what the bound allows.
+      const mib = 1024 * 1024
+      expect(Math.min(...added.slice(1, 3))).toBeGreaterThan(mib / 4)
+      const largestJob = Math.max(...added)
+      for (const size of bytes) {
+        expect(size).toBeLessThanOrEqual(maxMiB * mib + largestJob)
+      }
+      expect(core.info).toHaveBeenCalledWith(
+        expect.stringMatching(/holds .* MiB .* more than 2 MiB/)
+      )
+    },
+    gitTestTimeout
+  )
+
   const failsOnceInAFreshDirectory =
     'reports a failed checkout in a fresh directory without recreating it'
   it(
@@ -299,6 +373,48 @@ function fileText(commitSha: string, file: string): string {
   })
 }
 
+/**
+ * The files of one job's commit: 120 files of `bytes` random hex each, new
+ * in every job, so the depth-1 fetch of the commit writes them into a pack
+ * (more objects than fetch.unpackLimit).
+ */
+function jobFiles(job: number, bytes: number): {[file: string]: string} {
+  const files: {[file: string]: string} = {'dir-a/a.txt': `a, job ${job}\n`}
+  for (let i = 0; i < 120; i++) {
+    files[`dir-c/c${i}.txt`] = crypto.randomBytes(bytes / 2).toString('hex')
+  }
+  return files
+}
+
+/**
+ * The pack files under the repository's `.git`, and the bytes of every file
+ * there: none before the first job.
+ */
+function gitDirectoryFootprint(repository: string): {
+  packs: number
+  bytes: number
+} {
+  let packs = 0
+  let bytes = 0
+  const gitDir = path.join(repository, '.git')
+  const pending = fs.existsSync(gitDir) ? [gitDir] : []
+  while (pending.length > 0) {
+    const dir = pending.pop() as string
+    for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+      const entryPath = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        pending.push(entryPath)
+      } else {
+        bytes += fs.lstatSync(entryPath).size
+        if (entry.name.endsWith('.pack')) {
+          packs++
+        }
+      }
+    }
+  }
+  return {packs, bytes}
+}
+
 function uniqueText(label: string): string {
   return `${label}\n${crypto.randomBytes(512).toString('hex')}\n`
 }
@@ -314,6 +430,8 @@ function settingsFor(
     ref: 'refs/heads/main',
     commit: commitSha,
     clean: true,
+    keptRepositoryMaxPacks: 100,
+    keptRepositoryMaxMiB: 4096,
     filter: undefined,
     sparseCheckout: sparseCheckout as string[],
     sparseCheckoutConeMode: true,

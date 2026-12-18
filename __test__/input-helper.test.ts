@@ -101,6 +101,27 @@ describe('input-helper tests', () => {
     expect(settings.repositoryPath).toBe(gitHubWorkspace)
     expect(settings.setSafeDirectory).toBe(true)
     expect(settings.allowUnsafePrCheckout).toBe(false)
+    expect(settings.keptRepositoryMaxPacks).toBe(100)
+    expect(settings.keptRepositoryMaxMiB).toBe(4096)
+  })
+
+  it('reads the bounds of a kept repository', async () => {
+    inputs['kept-repository-max-packs'] = '20'
+    inputs['kept-repository-max-mib'] = '512'
+    const settings: IGitSourceSettings = await inputHelper.getInputs()
+    expect(settings.keptRepositoryMaxPacks).toBe(20)
+    expect(settings.keptRepositoryMaxMiB).toBe(512)
+  })
+
+  it('refuses a bound of a kept repository that is not a positive integer', async () => {
+    inputs['kept-repository-max-mib'] = '0'
+    await expect(inputHelper.getInputs()).rejects.toThrow(
+      "Input 'kept-repository-max-mib' must be a positive integer, not '0'"
+    )
+    inputs['kept-repository-max-mib'] = '1.5'
+    await expect(inputHelper.getInputs()).rejects.toThrow(
+      "Input 'kept-repository-max-mib' must be a positive integer, not '1.5'"
+    )
   })
 
   it('qualifies ref', async () => {

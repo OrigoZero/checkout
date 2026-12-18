@@ -57,6 +57,20 @@ inputs:
   clean:
     description: 'Whether to execute `git clean -ffdx && git reset --hard HEAD` before fetching'
     default: true
+  kept-repository-max-packs:
+    description: >
+      The most pack files the `.git` of a repository kept from an earlier job
+      may hold, its submodules' stores included. A runner that keeps its work
+      directory keeps the repository, every fetch adds a pack to it, and
+      automatic garbage collection is off; a repository holding more is
+      recreated before the fetch.
+    default: 100
+  kept-repository-max-mib:
+    description: >
+      The most mebibytes the `.git` of a repository kept from an earlier job
+      may hold, its submodules' stores included; a repository holding more is
+      recreated before the fetch.
+    default: 4096
   filter:
     description: >
       Partially clone against a given filter.

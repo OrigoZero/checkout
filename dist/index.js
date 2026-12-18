@@ -1221,10 +1221,13 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.prepareExistingDirectory = prepareExistingDirectory;
+exports.passesBounds = passesBounds;
+exports.measureGitDirectory = measureGitDirectory;
 exports.removeDirectoryContents = removeDirectoryContents;
 exports.restoreOwnership = restoreOwnership;
 exports.removeAbandonedLockFiles = removeAbandonedLockFiles;
 exports.findLockFiles = findLockFiles;
+exports.findGitProcessIn = findGitProcessIn;
 const assert = __importStar(__nccwpck_require__(9491));
 const core = __importStar(__nccwpck_require__(2186));
 const exec = __importStar(__nccwpck_require__(1514));
@@ -1232,7 +1235,7 @@ const fs = __importStar(__nccwpck_require__(7147));
 const fsHelper = __importStar(__nccwpck_require__(7219));
 const io = __importStar(__nccwpck_require__(7436));
 const path = __importStar(__nccwpck_require__(1017));
-function prepareExistingDirectory(git, repositoryPath, repositoryUrl, clean, ref) {
+function prepareExistingDirectory(git, repositoryPath, repositoryUrl, clean, ref, bounds) {
     return __awaiter(this, void 0, void 0, function* () {
         assert.ok(repositoryPath, 'Expected repositoryPath to be defined');
         assert.ok(repositoryUrl, 'Expected repositoryUrl to be defined');
@@ -1245,6 +1248,9 @@ function prepareExistingDirectory(git, repositoryPath, repositoryUrl, clean, ref
         // Fetch URL does not match
         else if (!fsHelper.directoryExistsSync(path.join(repositoryPath, '.git')) ||
             repositoryUrl !== (yield git.tryGetFetchUrl())) {
+            remove = true;
+        }
+        else if (passesBounds(repositoryPath, bounds)) {
             remove = true;
         }
         else {
@@ -1314,6 +1320,84 @@ function prepareExistingDirectory(git, repositoryPath, repositoryUrl, clean, ref
             yield removeDirectoryContents(repositoryPath);
         }
     });
+}
+/**
+ * Answers whether the `.git` of the repository kept at `repositoryPath`
+ * holds more than `bounds` allows, and states what it holds when it does.
+ *
+ * A runner that keeps its work directory keeps the repository's object store
+ * with it, and every fetch a job runs there adds to it: the checkout's own
+ * fetch adds a pack holding the whole tree of a shallow commit, a later step's
+ * fetch of more history or of tags adds another, an interrupted fetch leaves
+ * its `tmp_pack_*` file, a partial clone adds a pack for each object it
+ * fetches as a command reads it, and the refs and reflog entries each job
+ * leaves keep every earlier commit's objects reachable. The checkout turns
+ * off git's automatic garbage collection, so the store grows with every job.
+ * A store past the bounds is recreated: a fresh repository holds what this
+ * job's fetch brings and nothing an earlier job left.
+ *
+ * A live git process running in the repository keeps the repository as it
+ * is, with a warning naming the process, since recreating it would delete the
+ * store from under that process.
+ */
+function passesBounds(repositoryPath, bounds) {
+    const footprint = measureGitDirectory(path.join(repositoryPath, '.git'));
+    const mib = footprint.bytes / (1024 * 1024);
+    const past = [];
+    if (footprint.packs > bounds.maxPacks) {
+        past.push(`more than ${bounds.maxPacks} packs`);
+    }
+    if (mib > bounds.maxMiB) {
+        past.push(`more than ${bounds.maxMiB} MiB`);
+    }
+    if (past.length === 0) {
+        return false;
+    }
+    const held = `The repository kept from an earlier job holds ${footprint.packs} packs and ${mib.toFixed(1)} MiB in its .git, ${past.join(' and ')}`;
+    const gitProcess = findGitProcessIn(repositoryPath);
+    if (gitProcess) {
+        core.warning(`${held}. ${gitProcess} runs in it, so the checkout keeps the repository as it is.`);
+        return false;
+    }
+    core.info(`${held}. The repository will be recreated.`);
+    return true;
+}
+/**
+ * Counts the pack files under `gitDir` and the bytes of every file there,
+ * without following a symbolic link. A store can hold tens of thousands of
+ * files, so the directory is read synchronously, as one awaited read per
+ * file costs a round trip through the thread pool.
+ */
+function measureGitDirectory(gitDir) {
+    const footprint = { packs: 0, bytes: 0 };
+    const pending = [gitDir];
+    while (pending.length > 0) {
+        const dir = pending.pop();
+        let entries;
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        }
+        catch (_a) {
+            continue;
+        }
+        for (const entry of entries) {
+            const entryPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                pending.push(entryPath);
+                continue;
+            }
+            try {
+                footprint.bytes += fs.lstatSync(entryPath).size;
+            }
+            catch (_b) {
+                continue;
+            }
+            if (entry.isFile() && entry.name.endsWith('.pack')) {
+                footprint.packs++;
+            }
+        }
+    }
+    return footprint;
 }
 /**
  * Deletes the contents of the directory at `repositoryPath`. The directory
@@ -1477,33 +1561,19 @@ function findLockFiles(gitDir) {
  */
 function findLockHolders(lockPaths, repositoryPath) {
     const holders = new Map();
-    let pids;
-    try {
-        pids = fs
-            .readdirSync('/proc')
-            .filter(name => /^[0-9]+$/.test(name) && name !== `${process.pid}`);
-    }
-    catch (_a) {
+    const pids = readPids();
+    if (pids === undefined) {
         return holders;
     }
-    // The kernel names an open file and a working directory by its real path.
-    const repository = realPathOf(repositoryPath);
-    for (const pid of pids) {
-        const procDir = path.join('/proc', pid);
-        const name = readProcName(procDir);
-        if (name !== 'git' && !name.startsWith('git-')) {
-            continue;
+    const inRepository = findGitProcessIn(repositoryPath, pids);
+    if (inRepository) {
+        for (const lockPath of lockPaths) {
+            holders.set(lockPath, `${inRepository}, running in the repository`);
         }
-        const cwd = readLink(path.join(procDir, 'cwd'));
-        if (cwd !== undefined &&
-            (cwd === repository || cwd.startsWith(`${repository}${path.sep}`))) {
-            for (const lockPath of lockPaths) {
-                holders.set(lockPath, `process ${pid} (${name}), running in the repository`);
-            }
-            return holders;
-        }
+        return holders;
     }
     const wanted = new Map();
+    // The kernel names an open file by its real path.
     for (const lockPath of lockPaths) {
         wanted.set(realPathOf(lockPath), lockPath);
     }
@@ -1513,7 +1583,7 @@ function findLockHolders(lockPaths, repositoryPath) {
         try {
             fds = fs.readdirSync(path.join(procDir, 'fd'));
         }
-        catch (_b) {
+        catch (_a) {
             // The process ended or belongs to another user.
             continue;
         }
@@ -1526,6 +1596,42 @@ function findLockHolders(lockPaths, repositoryPath) {
         }
     }
     return holders;
+}
+/** The ids of every process but this one, or undefined without /proc. */
+function readPids() {
+    try {
+        return fs
+            .readdirSync('/proc')
+            .filter(name => /^[0-9]+$/.test(name) && name !== `${process.pid}`);
+    }
+    catch (_a) {
+        return undefined;
+    }
+}
+/**
+ * A live git process whose working directory is inside `repositoryPath`,
+ * described as `process <pid> (<name>)`, or undefined when none runs there
+ * or the host has no /proc.
+ */
+function findGitProcessIn(repositoryPath, pids = readPids()) {
+    if (pids === undefined) {
+        return undefined;
+    }
+    // The kernel names a working directory by its real path.
+    const repository = realPathOf(repositoryPath);
+    for (const pid of pids) {
+        const procDir = path.join('/proc', pid);
+        const name = readProcName(procDir);
+        if (name !== 'git' && !name.startsWith('git-')) {
+            continue;
+        }
+        const cwd = readLink(path.join(procDir, 'cwd'));
+        if (cwd !== undefined &&
+            (cwd === repository || cwd.startsWith(`${repository}${path.sep}`))) {
+            return `process ${pid} (${name})`;
+        }
+    }
+    return undefined;
 }
 /** A process's command name, or `unknown` once it has ended. */
 function readProcName(procDir) {
@@ -1647,7 +1753,10 @@ function getSource(settings) {
             }
             // Prepare existing directory, otherwise recreate
             if (isExisting) {
-                yield gitDirectoryHelper.prepareExistingDirectory(git, settings.repositoryPath, repositoryUrl, settings.clean, settings.ref);
+                yield gitDirectoryHelper.prepareExistingDirectory(git, settings.repositoryPath, repositoryUrl, settings.clean, settings.ref, {
+                    maxPacks: settings.keptRepositoryMaxPacks,
+                    maxMiB: settings.keptRepositoryMaxMiB
+                });
             }
             if (!git) {
                 // Downloading using REST API
@@ -2285,6 +2394,11 @@ function getInputs() {
         // Clean
         result.clean = (core.getInput('clean') || 'true').toUpperCase() === 'TRUE';
         core.debug(`clean = ${result.clean}`);
+        // Bounds of a kept repository
+        result.keptRepositoryMaxPacks = positiveInteger('kept-repository-max-packs', '100');
+        core.debug(`kept repository max packs = ${result.keptRepositoryMaxPacks}`);
+        result.keptRepositoryMaxMiB = positiveInteger('kept-repository-max-mib', '4096');
+        core.debug(`kept repository max MiB = ${result.keptRepositoryMaxMiB}`);
         // Filter
         const filter = core.getInput('filter');
         if (filter) {
@@ -2370,6 +2484,15 @@ function getInputs() {
         }
         return result;
     });
+}
+/** The input `name` as a positive integer, `fallback` when it is empty. */
+function positiveInteger(name, fallback) {
+    const text = core.getInput(name) || fallback;
+    const value = Number(text);
+    if (!Number.isInteger(value) || value <= 0) {
+        throw new Error(`Input '${name}' must be a positive integer, not '${text}'`);
+    }
+    return value;
 }
 
 
