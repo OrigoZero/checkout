@@ -804,6 +804,20 @@ class GitCommandManager {
     getWorkingDirectory() {
         return this.workingDirectory;
     }
+    /**
+     * Every entry of the index, one `<mode> <object>\t<path>` line each, read
+     * from the entries themselves rather than the cache-tree.
+     */
+    indexEntries() {
+        return __awaiter(this, void 0, void 0, function* () {
+            const lines = yield this.execGitNulTerminated(['ls-files', '--stage', '-z']);
+            return lines.map(line => {
+                const tab = line.indexOf('\t');
+                const [mode, object] = line.substring(0, tab).split(' ');
+                return `${mode} ${object}${line.substring(tab)}`;
+            });
+        });
+    }
     init() {
         return __awaiter(this, void 0, void 0, function* () {
             yield this.execGit(['init', this.workingDirectory]);
@@ -914,6 +928,26 @@ class GitCommandManager {
             return !!output.stdout.trim();
         });
     }
+    /**
+     * Every file and submodule the tree `treeish` names, recursively, one line
+     * each as `indexEntries` states an entry.
+     */
+    treeEntries(treeish) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const lines = yield this.execGitNulTerminated([
+                'ls-tree',
+                '-r',
+                '--full-tree',
+                '-z',
+                treeish
+            ]);
+            return lines.map(line => {
+                const tab = line.indexOf('\t');
+                const [mode, , object] = line.substring(0, tab).split(' ');
+                return `${mode} ${object}${line.substring(tab)}`;
+            });
+        });
+    }
     tryClean() {
         return __awaiter(this, void 0, void 0, function* () {
             const output = yield this.execGit(['clean', '-ffdx'], true);
@@ -1020,6 +1054,25 @@ class GitCommandManager {
             const result = new GitCommandManager();
             yield result.initializeCommandManager(workingDirectory, lfs, doSparseCheckout);
             return result;
+        });
+    }
+    /**
+     * The NUL-terminated records a git command prints, decoded as UTF-8 once
+     * the whole output is read, so no record is split across a chunk boundary
+     * of the pipe. The output is not echoed to the log.
+     */
+    execGitNulTerminated(args) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const chunks = [];
+            yield this.execGit(args, false, true, {
+                stdout: (data) => {
+                    chunks.push(data);
+                }
+            });
+            return Buffer.concat(chunks)
+                .toString('utf8')
+                .split('\0')
+                .filter(record => record.length > 0);
         });
     }
     execGit(args_1) {
@@ -1807,6 +1860,51 @@ function fetchAndCheckout(git, settings, repositoryUrl, authHelper) {
         core.startGroup('Checking out the ref');
         yield git.checkout(checkoutInfo.ref, checkoutInfo.startPoint);
         core.endGroup();
+        core.startGroup('Verifying the index holds the checked out tree');
+        yield verifyIndexHoldsHead(git);
+        core.endGroup();
+    });
+}
+/** How many paths an error names of a list of index entries. */
+const NAMED_PATHS = 10;
+/**
+ * Throws when the index holds other entries than the tree HEAD names. Git
+ * takes a directory's entries as matching a tree whenever the index's
+ * cache-tree records that tree for the directory, so an index kept from an
+ * earlier job whose entries under such a directory were lost or point at
+ * other bytes passes `git status`, `git clean`, `git reset --hard` and
+ * `git checkout --force` as it is: the work tree then lacks files the commit
+ * holds, or holds other bytes at their paths, and nothing reports it. The
+ * listings compared here read the index's entries and the commit's trees
+ * themselves.
+ */
+function verifyIndexHoldsHead(git) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const index = yield git.indexEntries();
+        const tree = yield git.treeEntries('HEAD');
+        const inIndex = new Set(index);
+        const inTree = new Set(tree);
+        const lacking = tree.filter(entry => !inIndex.has(entry));
+        const other = index.filter(entry => !inTree.has(entry));
+        if (lacking.length === 0 && other.length === 0) {
+            core.info(`The index holds the ${tree.length} entries of HEAD's tree`);
+            return;
+        }
+        const named = (entries) => {
+            const paths = entries
+                .slice(0, NAMED_PATHS)
+                .map(entry => entry.substring(entry.indexOf('\t') + 1));
+            const more = entries.length - paths.length;
+            return paths.join(', ') + (more > 0 ? ` and ${more} more` : '');
+        };
+        const parts = [];
+        if (lacking.length > 0) {
+            parts.push(`it lacks ${lacking.length} entries of HEAD's tree (${named(lacking)})`);
+        }
+        if (other.length > 0) {
+            parts.push(`it holds ${other.length} entries HEAD's tree does not (${named(other)})`);
+        }
+        throw new Error(`The index does not hold the tree HEAD names after the checkout: ${parts.join('; ')}`);
     });
 }
 function getGitCommandManager(settings) {

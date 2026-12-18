@@ -797,6 +797,7 @@ async function setup(testName: string): Promise<void> {
     fetch: jest.fn(),
     getDefaultBranch: jest.fn(),
     getWorkingDirectory: jest.fn(() => repositoryPath),
+    indexEntries: jest.fn(async () => []),
     init: jest.fn(),
     isDetached: jest.fn(),
     lfsFetch: jest.fn(),
@@ -814,6 +815,7 @@ async function setup(testName: string): Promise<void> {
       return true
     }),
     tagExists: jest.fn(),
+    treeEntries: jest.fn(async () => []),
     tryClean: jest.fn(async () => {
       return true
     }),
