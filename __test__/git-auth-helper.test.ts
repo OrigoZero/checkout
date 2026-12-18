@@ -1094,6 +1094,8 @@ async function setup(testName: string): Promise<void> {
   settings = {
     authToken: 'some auth token',
     clean: true,
+    keptRepositoryMaxPacks: 100,
+    keptRepositoryMaxMiB: 4096,
     commit: '',
     filter: undefined,
     sparseCheckout: [],

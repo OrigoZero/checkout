@@ -100,6 +100,18 @@ export async function getInputs(): Promise<IGitSourceSettings> {
   result.clean = (core.getInput('clean') || 'true').toUpperCase() === 'TRUE'
   core.debug(`clean = ${result.clean}`)
 
+  // Bounds of a kept repository
+  result.keptRepositoryMaxPacks = positiveInteger(
+    'kept-repository-max-packs',
+    '100'
+  )
+  core.debug(`kept repository max packs = ${result.keptRepositoryMaxPacks}`)
+  result.keptRepositoryMaxMiB = positiveInteger(
+    'kept-repository-max-mib',
+    '4096'
+  )
+  core.debug(`kept repository max MiB = ${result.keptRepositoryMaxMiB}`)
+
   // Filter
   const filter = core.getInput('filter')
   if (filter) {
@@ -200,4 +212,14 @@ export async function getInputs(): Promise<IGitSourceSettings> {
   }
 
   return result
+}
+
+/** The input `name` as a positive integer, `fallback` when it is empty. */
+function positiveInteger(name: string, fallback: string): number {
+  const text = core.getInput(name) || fallback
+  const value = Number(text)
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error(`Input '${name}' must be a positive integer, not '${text}'`)
+  }
+  return value
 }

@@ -12,6 +12,7 @@ let repositoryPath: string
 let repositoryUrl: string
 let clean: boolean
 let ref: string
+let bounds: gitDirectoryHelper.KeptRepositoryBounds
 let git: IGitCommandManager
 const unremovable: string[] = []
 
@@ -51,7 +52,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -74,7 +76,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -100,7 +103,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -122,7 +126,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -151,7 +156,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -202,7 +208,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -340,7 +347,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       differentRepositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -365,7 +373,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -391,7 +400,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -416,7 +426,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -441,7 +452,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -472,7 +484,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -500,7 +513,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -531,7 +545,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -581,7 +596,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -631,7 +647,8 @@ describe('git-directory-helper tests', () => {
         repositoryPath,
         repositoryUrl,
         clean,
-        ref
+        ref,
+        bounds
       )
 
       // Assert: the checkout stops, naming the lock and its holder, and
@@ -684,7 +701,8 @@ describe('git-directory-helper tests', () => {
         repositoryPath,
         repositoryUrl,
         clean,
-        ref
+        ref,
+        bounds
       )
 
       // Assert: every lock stays and the checkout stops, naming the process
@@ -699,6 +717,143 @@ describe('git-directory-helper tests', () => {
     } finally {
       running.kill('SIGKILL')
     }
+  })
+
+  const recreatesPastThePackBound =
+    'recreates a kept repository whose .git holds more packs than its bound, submodule stores included (OrigoZero/zero#35814)'
+  it(recreatesPastThePackBound, async () => {
+    // Arrange: two fetches' packs in the repository's store and two in a
+    // submodule's, against a bound of three.
+    await setup(recreatesPastThePackBound)
+    await fs.promises.writeFile(path.join(repositoryPath, 'my-file'), '')
+    writePacks(path.join(repositoryPath, '.git'), 2, 16)
+    writePacks(path.join(repositoryPath, '.git', 'modules', 'luau'), 2, 16)
+    bounds = {maxPacks: 3, maxMiB: 4096}
+
+    // Act
+    await gitDirectoryHelper.prepareExistingDirectory(
+      git,
+      repositoryPath,
+      repositoryUrl,
+      clean,
+      ref,
+      bounds
+    )
+
+    // Assert
+    expect(await fs.promises.readdir(repositoryPath)).toEqual([])
+    expect(git.tryClean).not.toHaveBeenCalled()
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'holds 4 packs and 0.0 MiB in its .git, more than 3 packs. The repository will be recreated.'
+      )
+    )
+  })
+
+  const keepsWithinThePackBound =
+    'keeps a kept repository whose .git holds as many packs as its bound (OrigoZero/zero#35814)'
+  it(keepsWithinThePackBound, async () => {
+    // Arrange
+    await setup(keepsWithinThePackBound)
+    await fs.promises.writeFile(path.join(repositoryPath, 'my-file'), '')
+    writePacks(path.join(repositoryPath, '.git'), 3, 16)
+    bounds = {maxPacks: 3, maxMiB: 4096}
+
+    // Act
+    await gitDirectoryHelper.prepareExistingDirectory(
+      git,
+      repositoryPath,
+      repositoryUrl,
+      clean,
+      ref,
+      bounds
+    )
+
+    // Assert
+    expect((await fs.promises.readdir(repositoryPath)).sort()).toEqual([
+      '.git',
+      'my-file'
+    ])
+    expect(git.tryClean).toHaveBeenCalled()
+  })
+
+  const recreatesPastTheByteBound =
+    "recreates a kept repository whose .git holds more bytes than its bound, an interrupted fetch's tmp_pack included (OrigoZero/zero#35759)"
+  it(recreatesPastTheByteBound, async () => {
+    // Arrange: one pack of 768 KiB and an interrupted fetch's 512 KiB
+    // tmp_pack, against a bound of 1 MiB.
+    await setup(recreatesPastTheByteBound)
+    await fs.promises.writeFile(path.join(repositoryPath, 'my-file'), '')
+    writePacks(path.join(repositoryPath, '.git'), 1, 768 * 1024)
+    writeInterruptedFetch(path.join(repositoryPath, '.git'), 512 * 1024)
+    bounds = {maxPacks: 100, maxMiB: 1}
+
+    // Act
+    await gitDirectoryHelper.prepareExistingDirectory(
+      git,
+      repositoryPath,
+      repositoryUrl,
+      clean,
+      ref,
+      bounds
+    )
+
+    // Assert
+    expect(await fs.promises.readdir(repositoryPath)).toEqual([])
+    expect(core.info).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'holds 1 packs and 1.3 MiB in its .git, more than 1 MiB. The repository will be recreated.'
+      )
+    )
+  })
+
+  const keepsPastTheBoundForALiveGitProcess =
+    'keeps a kept repository past its bound while a live git process runs in it (OrigoZero/zero#35759)'
+  itWithProc(keepsPastTheBoundForALiveGitProcess, async () => {
+    // Arrange: a git process runs in the repository, as an orphaned fetch
+    // writing its tmp_pack does.
+    await setup(keepsPastTheBoundForALiveGitProcess)
+    execFileSync('git', ['init', '--quiet', repositoryPath])
+    await fs.promises.writeFile(path.join(repositoryPath, 'my-file'), '')
+    writePacks(path.join(repositoryPath, '.git'), 1, 768 * 1024)
+    writeInterruptedFetch(path.join(repositoryPath, '.git'), 512 * 1024)
+    bounds = {maxPacks: 100, maxMiB: 1}
+    const running = spawn('git', ['hash-object', '--stdin'], {
+      cwd: repositoryPath,
+      stdio: ['pipe', 'ignore', 'ignore']
+    })
+    const comm = path.join('/proc', `${running.pid}`, 'comm')
+    while (
+      !fs.existsSync(comm) ||
+      fs.readFileSync(comm, 'utf8').trim() !== 'git'
+    ) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+
+    try {
+      // Act
+      await gitDirectoryHelper.prepareExistingDirectory(
+        git,
+        repositoryPath,
+        repositoryUrl,
+        clean,
+        ref,
+        bounds
+      )
+    } finally {
+      running.kill('SIGKILL')
+    }
+
+    // Assert
+    expect((await fs.promises.readdir(repositoryPath)).sort()).toEqual([
+      '.git',
+      'my-file'
+    ])
+    expect(core.warning).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `more than 1 MiB. process ${running.pid} (git) runs in it, so the checkout keeps the repository as it is.`
+      )
+    )
   })
 
   const removesAncestorRemoteBranch = 'removes ancestor remote branch'
@@ -718,7 +873,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -750,7 +906,8 @@ describe('git-directory-helper tests', () => {
       repositoryPath,
       repositoryUrl,
       clean,
-      ref
+      ref,
+      bounds
     )
 
     // Assert
@@ -763,6 +920,31 @@ describe('git-directory-helper tests', () => {
     )
   })
 })
+
+/**
+ * Writes `count` pack files of `bytes` bytes each, with their indexes, into
+ * the object store of the git directory `gitDir`.
+ */
+function writePacks(gitDir: string, count: number, bytes: number): void {
+  const packDir = path.join(gitDir, 'objects', 'pack')
+  fs.mkdirSync(packDir, {recursive: true})
+  for (let i = 0; i < count; i++) {
+    const name = `pack-${i.toString(16).padStart(40, '0')}`
+    fs.writeFileSync(path.join(packDir, `${name}.pack`), Buffer.alloc(bytes))
+    fs.writeFileSync(path.join(packDir, `${name}.idx`), '')
+  }
+}
+
+/**
+ * Writes the `tmp_pack_*` file of `bytes` bytes a fetch interrupted while
+ * receiving its pack leaves in the object store of the git directory
+ * `gitDir`.
+ */
+function writeInterruptedFetch(gitDir: string, bytes: number): void {
+  const packDir = path.join(gitDir, 'objects', 'pack')
+  fs.mkdirSync(packDir, {recursive: true})
+  fs.writeFileSync(path.join(packDir, 'tmp_pack_AbCdEf'), Buffer.alloc(bytes))
+}
 
 async function setup(testName: string): Promise<void> {
   testName = testName.replace(/[^a-zA-Z0-9_]+/g, '-')
@@ -779,6 +961,9 @@ async function setup(testName: string): Promise<void> {
 
   // Ref
   ref = ''
+
+  // Bounds of the kept repository
+  bounds = {maxPacks: 100, maxMiB: 4096}
 
   // Git command manager
   git = {

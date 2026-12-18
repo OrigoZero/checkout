@@ -30,6 +30,18 @@ export interface IGitSourceSettings {
   clean: boolean
 
   /**
+   * The most pack files the `.git` of a repository kept from an earlier job
+   * holds, its submodules' stores included, before the checkout recreates it
+   */
+  keptRepositoryMaxPacks: number
+
+  /**
+   * The most mebibytes the `.git` of a repository kept from an earlier job
+   * holds, its submodules' stores included, before the checkout recreates it
+   */
+  keptRepositoryMaxMiB: number
+
+  /**
    * The filter determining which objects to include
    */
   filter: string | undefined
