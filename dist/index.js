@@ -2498,6 +2498,478 @@ function positiveInteger(name, fallback) {
 
 /***/ }),
 
+/***/ 9686:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || function (mod) {
+    if (mod && mod.__esModule) return mod;
+    var result = {};
+    if (mod != null) for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
+    __setModuleDefault(result, mod);
+    return result;
+};
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.begin = begin;
+exports.finish = finish;
+exports.keeperOf = keeperOf;
+exports.keep = keep;
+exports.endProcesses = endProcesses;
+exports.readProcess = readProcess;
+const core = __importStar(__nccwpck_require__(2186));
+const fs = __importStar(__nccwpck_require__(7147));
+const path = __importStar(__nccwpck_require__(1017));
+const child_process_1 = __nccwpck_require__(2081);
+const git_directory_helper_1 = __nccwpck_require__(8609);
+/** Carries the job to a keeper process, and makes this entry point one. */
+const KEEPER = 'CHECKOUT_JOB_KEEPER';
+/** The variable the runner puts in the environment of all a job starts. */
+const TRACKING = 'RUNNER_TRACKING_ID';
+/**
+ * The folder's name inside RUNNER_TEMP. One letter: Chromium opens a unix
+ * socket 45 characters below its TMPDIR, scripts hand it folders nested two
+ * deep in the job's, and a socket path takes 107.
+ */
+const FOLDER = 't';
+/** How long the end of a job keeps ending processes. */
+const END_WITHIN_MS = 30000;
+/** How long one read of process environments may take. */
+const READ_WITHIN_MS = 3000;
+/** The kernel's clock ticks per second, as /proc states times. */
+const TICKS = 100;
+const sleep = (ms) => __awaiter(void 0, void 0, void 0, function* () { return new Promise(resolve => setTimeout(resolve, ms)); });
+/**
+ * Give the job its temporary folder and start its keeper. A later checkout of
+ * the same job finds the folder given and changes nothing.
+ */
+function begin() {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a, _b, _c, _d;
+        const runnerTemp = process.env['RUNNER_TEMP'];
+        if (!runnerTemp) {
+            return undefined;
+        }
+        const temporary = path.join(runnerTemp, FOLDER);
+        if (process.env['TMPDIR'] === temporary) {
+            return undefined;
+        }
+        yield fs.promises.mkdir(temporary, { recursive: true });
+        const parent = readProcess(process.ppid);
+        const worker = (parent === null || parent === void 0 ? void 0 : parent.name) === 'Runner.Worker' ? parent : undefined;
+        const job = {
+            temporary,
+            identity: (_a = identityOf(temporary)) !== null && _a !== void 0 ? _a : '',
+            folders: [process.env['RUNNER_WORKSPACE'], runnerTemp]
+                .filter((folder) => !!folder)
+                .map(folder => realPath(folder)),
+            startedAt: (_c = (_b = (worker !== null && worker !== void 0 ? worker : readProcess(process.pid))) === null || _b === void 0 ? void 0 : _b.startedAt) !== null && _c !== void 0 ? _c : 0,
+            trackingId: (_d = process.env[TRACKING]) !== null && _d !== void 0 ? _d : ''
+        };
+        core.exportVariable('TMPDIR', temporary);
+        if (worker) {
+            startKeeper(job, worker);
+        }
+        return job;
+    });
+}
+/** End what the job left, and say what that was. */
+function finish(job) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const left = yield endProcesses(job);
+        if (left.ended.length > 0) {
+            core.info(`Ended ${left.ended.length} process(es) the job left running: ${left.ended.join(', ')}`);
+        }
+        if (left.running.length > 0) {
+            core.warning(`The job left process(es) that did not end within ${END_WITHIN_MS / 1000}s of being killed: ${left.running.join(', ')}`);
+        }
+        if (left.unread.length > 0) {
+            core.warning(`The environment of these process(es) could not be read, so whether they are the job's is not known: ${left.unread.join(', ')}`);
+        }
+        const removed = yield removeTemporary(job);
+        if (removed.length > 0) {
+            core.info(`Removed ${removed.length} entries the job left in ${job.temporary}: ${removed.slice(0, 20).join(', ')}${removed.length > 20 ? ', ...' : ''}`);
+        }
+    });
+}
+/** The job this process keeps, when it was started as a keeper. */
+function keeperOf() {
+    const stated = process.env[KEEPER];
+    return stated ? JSON.parse(stated) : undefined;
+}
+/**
+ * Wait for the job's worker to end, then end what the job left. A process
+ * found by the folder it works in is the job's only when it started before
+ * the worker was last seen, since the runner's next job works in the same
+ * folders.
+ */
+function keep(job, worker) {
+    return __awaiter(this, void 0, void 0, function* () {
+        let seen = ticksSinceBoot();
+        for (;;) {
+            const now = ticksSinceBoot();
+            const found = readProcess(worker.pid);
+            if ((found === null || found === void 0 ? void 0 : found.startedAt) !== worker.startedAt || found.state === 'Z') {
+                break;
+            }
+            seen = now;
+            yield sleep(1000);
+        }
+        yield endProcesses(job, seen);
+        yield removeTemporary(job);
+    });
+}
+/**
+ * Start the keeper: in a session of its own, in no folder of the job, and
+ * without the runner's tracking id, so the runner's clean-up of a job leaves
+ * it to finish.
+ */
+function startKeeper(job, worker) {
+    const env = {
+        PATH: process.env['PATH'],
+        HOME: process.env['HOME'],
+        [KEEPER]: JSON.stringify({
+            job,
+            worker: { pid: worker.pid, startedAt: worker.startedAt }
+        })
+    };
+    const keeper = (0, child_process_1.spawn)(process.execPath, [process.argv[1]], {
+        cwd: '/',
+        detached: true,
+        env,
+        stdio: 'ignore'
+    });
+    keeper.on('error', error => core.warning(`The job's keeper did not start: ${error.message}`));
+    keeper.unref();
+}
+/**
+ * End every process of the job, looking again until none is found: a process
+ * that is still alive while the others are being ended can start another.
+ * `until` bounds, in clock ticks since boot, when a process found by its
+ * folder started.
+ */
+function endProcesses(job, until) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a;
+        const ended = new Map();
+        const unread = new Map();
+        const deadline = Date.now() + END_WITHIN_MS;
+        let clear = 0;
+        for (;;) {
+            const found = yield processesOf(job, until !== null && until !== void 0 ? until : Infinity, unread);
+            const before = ended.size;
+            for (const one of found) {
+                if (((_a = readProcess(one.pid)) === null || _a === void 0 ? void 0 : _a.startedAt) !== one.startedAt) {
+                    continue;
+                }
+                try {
+                    process.kill(one.pid, 'SIGKILL');
+                    ended.set(keyOf(one), `${one.name} (${one.pid})`);
+                }
+                catch (_b) {
+                    // It ended by itself, or it is another user's.
+                }
+            }
+            clear = found.length === 0 ? clear + 1 : 0;
+            if (clear === 2 || Date.now() > deadline) {
+                for (const one of found) {
+                    ended.delete(keyOf(one));
+                }
+                return {
+                    ended: [...ended.values()],
+                    running: found.map(p => `${p.name} (${p.pid}, state ${p.state})`),
+                    unread: [...unread.values()]
+                        .filter(p => { var _a; return ((_a = readProcess(p.pid)) === null || _a === void 0 ? void 0 : _a.startedAt) === p.startedAt; })
+                        .map(p => `${p.name} (${p.pid}, state ${p.state})`)
+                };
+            }
+            if (ended.size === before) {
+                yield sleep(100);
+            }
+        }
+    });
+}
+/**
+ * The processes of the job that run now, other than this one and the ones it
+ * runs under: those whose program or working folder is in the job's folders,
+ * those that carry the runner's id for the job, and all that these started.
+ *
+ * Reading a process's command line or environment waits on a lock of that
+ * process, which one stuck in a driver may never give, so no command line is
+ * read, and environments are read by a process that is given up on. A
+ * process given up on goes into `unread` and is not read again.
+ */
+function processesOf(job, until, unread) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const all = listProcesses();
+        const own = new Set();
+        for (let at = all.get(process.pid); at && !own.has(at.pid); at = all.get(at.parent)) {
+            own.add(at.pid);
+        }
+        const candidates = [...all.values()].filter(p => !own.has(p.pid) && p.state !== 'Z' && p.startedAt >= job.startedAt);
+        const found = new Map();
+        const rest = [];
+        for (const one of candidates) {
+            if (one.startedAt <= until && worksIn(one.pid, job.folders)) {
+                found.set(one.pid, one);
+            }
+            else if (!unread.has(keyOf(one))) {
+                rest.push(one);
+            }
+        }
+        const { carrying, silent } = yield carryingId(job.trackingId, rest);
+        for (const one of carrying) {
+            found.set(one.pid, one);
+        }
+        for (const one of silent) {
+            unread.set(keyOf(one), one);
+        }
+        for (let grew = true; grew;) {
+            grew = false;
+            for (const one of candidates) {
+                if (!found.has(one.pid) && found.has(one.parent)) {
+                    found.set(one.pid, one);
+                    grew = true;
+                }
+            }
+        }
+        return [...found.values()];
+    });
+}
+/** Names one process: a process id is used again once its process ended. */
+function keyOf(one) {
+    return `${one.pid} ${one.startedAt}`;
+}
+/** Whether the process's working folder or program is in one of `folders`. */
+function worksIn(pid, folders) {
+    return ['cwd', 'exe'].some(link => {
+        let target;
+        try {
+            target = fs.readlinkSync(`/proc/${pid}/${link}`);
+        }
+        catch (_a) {
+            return false;
+        }
+        return folders.some(folder => target === folder || target.startsWith(`${folder}/`));
+    });
+}
+/**
+ * Which of `processes` carry the runner's id for the job in their
+ * environment, and which gave no answer.
+ */
+function carryingId(trackingId, processes) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a;
+        if (!trackingId) {
+            return { carrying: [], silent: [] };
+        }
+        const uid = (_a = process.getuid) === null || _a === void 0 ? void 0 : _a.call(process);
+        const ours = processes.filter(one => {
+            try {
+                return uid === 0 || fs.statSync(`/proc/${one.pid}`).uid === uid;
+            }
+            catch (_a) {
+                return false;
+            }
+        });
+        const entry = `${TRACKING}=${trackingId}`;
+        const together = yield environmentsHolding(entry, ours);
+        if (together) {
+            return { carrying: together, silent: [] };
+        }
+        const carrying = [];
+        const silent = [];
+        yield Promise.all(ours.map((one) => __awaiter(this, void 0, void 0, function* () {
+            const answer = yield environmentsHolding(entry, [one]);
+            if (answer) {
+                carrying.push(...answer);
+            }
+            else {
+                silent.push(one);
+            }
+        })));
+        return { carrying, silent };
+    });
+}
+/**
+ * Those of `processes` whose environment holds `entry`, or undefined when the
+ * read was given up.
+ */
+function environmentsHolding(entry, processes) {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (processes.length === 0) {
+            return [];
+        }
+        return new Promise(resolve => {
+            const files = processes.map(one => `/proc/${one.pid}/environ`);
+            const reader = (0, child_process_1.spawn)('grep', ['-slzxF', '-e', entry, '--', ...files], {
+                cwd: '/',
+                env: { PATH: process.env['PATH'] },
+                stdio: ['ignore', 'pipe', 'ignore']
+            });
+            let names = '';
+            const settle = (answer) => {
+                clearTimeout(limit);
+                resolve(answer);
+            };
+            const limit = setTimeout(() => {
+                reader.kill('SIGKILL');
+                reader.stdout.destroy();
+                reader.unref();
+                settle(undefined);
+            }, READ_WITHIN_MS);
+            reader.stdout.on('data', data => (names += data));
+            reader.on('error', () => settle(undefined));
+            reader.on('close', () => {
+                const held = new Set(names.split('\n'));
+                settle(processes.filter(one => held.has(`/proc/${one.pid}/environ`)));
+            });
+        });
+    });
+}
+/** Every process of the host, by id; empty on a host without /proc. */
+function listProcesses() {
+    const all = new Map();
+    let names = [];
+    try {
+        names = fs.readdirSync('/proc');
+    }
+    catch (_a) {
+        // A host without /proc: the runner's own clean-up is what ends a job.
+    }
+    for (const name of names) {
+        const one = /^\d+$/.test(name) ? readProcess(Number(name)) : undefined;
+        if (one) {
+            all.set(one.pid, one);
+        }
+    }
+    return all;
+}
+/** The process `pid`, or undefined when there is none. */
+function readProcess(pid) {
+    let stat;
+    try {
+        stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    }
+    catch (_a) {
+        return undefined;
+    }
+    // `<pid> (<name>) <state> <parent> ...`, and a name may hold parentheses.
+    const nameEnd = stat.lastIndexOf(')');
+    const fields = stat.slice(nameEnd + 2).split(' ');
+    return {
+        pid,
+        name: stat.slice(stat.indexOf('(') + 1, nameEnd),
+        state: fields[0],
+        parent: Number(fields[1]),
+        startedAt: Number(fields[19])
+    };
+}
+function ticksSinceBoot() {
+    const uptime = fs.readFileSync('/proc/uptime', 'utf8');
+    return Math.floor(Number(uptime.split(' ')[0]) * TICKS);
+}
+function realPath(folder) {
+    try {
+        return fs.realpathSync(folder);
+    }
+    catch (_a) {
+        return folder;
+    }
+}
+function identityOf(folder) {
+    try {
+        const stat = fs.lstatSync(folder);
+        return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+    }
+    catch (_a) {
+        return undefined;
+    }
+}
+/**
+ * Remove the job's temporary folder, folders whose mode refuses it and
+ * entries of another user included. Returns the names it held.
+ */
+function removeTemporary(job) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a;
+        if (identityOf(job.temporary) !== job.identity) {
+            return [];
+        }
+        let names = [];
+        const remove = () => __awaiter(this, void 0, void 0, function* () {
+            try {
+                yield fs.promises.rm(job.temporary, { recursive: true, force: true });
+                return undefined;
+            }
+            catch (error) {
+                return error;
+            }
+        });
+        try {
+            names = yield fs.promises.readdir(job.temporary);
+        }
+        catch (_b) {
+            // The removal below states what refuses it.
+        }
+        let refused = yield remove();
+        if (refused) {
+            yield openFolders(job.temporary);
+            refused = yield remove();
+        }
+        if (refused && (yield (0, git_directory_helper_1.restoreOwnership)(job.temporary))) {
+            yield openFolders(job.temporary);
+            refused = yield remove();
+        }
+        if (refused) {
+            core.warning(`The job's temporary folder could not be removed: ${(_a = refused === null || refused === void 0 ? void 0 : refused.message) !== null && _a !== void 0 ? _a : refused}`);
+        }
+        return names;
+    });
+}
+/** Give this user every right on each folder under `folder` that it owns. */
+function openFolders(folder) {
+    return __awaiter(this, void 0, void 0, function* () {
+        yield fs.promises.chmod(folder, 0o700).catch(() => undefined);
+        const entries = yield fs.promises
+            .readdir(folder, { withFileTypes: true })
+            .catch(() => []);
+        for (const entry of entries) {
+            if (entry.isDirectory()) {
+                yield openFolders(path.join(folder, entry.name));
+            }
+        }
+    });
+}
+
+
+/***/ }),
+
 /***/ 3109:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -2540,11 +3012,21 @@ const core = __importStar(__nccwpck_require__(2186));
 const coreCommand = __importStar(__nccwpck_require__(7351));
 const gitSourceProvider = __importStar(__nccwpck_require__(9210));
 const inputHelper = __importStar(__nccwpck_require__(5480));
+const jobEnd = __importStar(__nccwpck_require__(9686));
 const path = __importStar(__nccwpck_require__(1017));
 const stateHelper = __importStar(__nccwpck_require__(4866));
 function run() {
     return __awaiter(this, void 0, void 0, function* () {
-        var _a;
+        var _a, _b;
+        try {
+            const job = yield jobEnd.begin();
+            if (job) {
+                stateHelper.setJob(job);
+            }
+        }
+        catch (error) {
+            core.warning(`The job was given no temporary folder of its own: ${(_a = error === null || error === void 0 ? void 0 : error.message) !== null && _a !== void 0 ? _a : error}`);
+        }
         try {
             const sourceSettings = yield inputHelper.getInputs();
             try {
@@ -2560,23 +3042,36 @@ function run() {
             }
         }
         catch (error) {
-            core.setFailed(`${(_a = error === null || error === void 0 ? void 0 : error.message) !== null && _a !== void 0 ? _a : error}`);
+            core.setFailed(`${(_b = error === null || error === void 0 ? void 0 : error.message) !== null && _b !== void 0 ? _b : error}`);
         }
     });
 }
 function cleanup() {
     return __awaiter(this, void 0, void 0, function* () {
-        var _a;
+        var _a, _b;
         try {
-            yield gitSourceProvider.cleanup(stateHelper.RepositoryPath);
+            if (stateHelper.StartedJob) {
+                yield jobEnd.finish(stateHelper.StartedJob);
+            }
         }
         catch (error) {
             core.warning(`${(_a = error === null || error === void 0 ? void 0 : error.message) !== null && _a !== void 0 ? _a : error}`);
         }
+        try {
+            yield gitSourceProvider.cleanup(stateHelper.RepositoryPath);
+        }
+        catch (error) {
+            core.warning(`${(_b = error === null || error === void 0 ? void 0 : error.message) !== null && _b !== void 0 ? _b : error}`);
+        }
     });
 }
+// The keeper of a job, started by its main action
+const kept = jobEnd.keeperOf();
+if (kept) {
+    jobEnd.keep(kept.job, kept.worker);
+}
 // Main
-if (!stateHelper.IsPost) {
+else if (!stateHelper.IsPost) {
     run();
 }
 // Post
@@ -3007,7 +3502,8 @@ var __importStar = (this && this.__importStar) || function (mod) {
     return result;
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.SshKnownHostsPath = exports.SshKeyPath = exports.PostSetSafeDirectory = exports.RepositoryPath = exports.IsPost = void 0;
+exports.StartedJob = exports.SshKnownHostsPath = exports.SshKeyPath = exports.PostSetSafeDirectory = exports.RepositoryPath = exports.IsPost = void 0;
+exports.setJob = setJob;
 exports.setRepositoryPath = setRepositoryPath;
 exports.setSshKeyPath = setSshKeyPath;
 exports.setSshKnownHostsPath = setSshKnownHostsPath;
@@ -3033,6 +3529,18 @@ exports.SshKeyPath = core.getState('sshKeyPath');
  * The SSH known hosts path for the POST action. The value is empty during the MAIN action.
  */
 exports.SshKnownHostsPath = core.getState('sshKnownHostsPath');
+/**
+ * The job this checkout started, for the POST action. The value is undefined during the MAIN action, and in a job whose earlier checkout started it.
+ */
+exports.StartedJob = core.getState('job')
+    ? JSON.parse(core.getState('job'))
+    : undefined;
+/**
+ * Save the job this checkout started so the POST action can end it.
+ */
+function setJob(job) {
+    core.saveState('job', job);
+}
 /**
  * Save the repository path so the POST action can retrieve the value.
  */

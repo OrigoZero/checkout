@@ -1,4 +1,5 @@
 import * as core from '@actions/core'
+import type {Job} from './job-end'
 
 /**
  * Indicates whether the POST action is running
@@ -24,6 +25,20 @@ export const SshKeyPath = core.getState('sshKeyPath')
  * The SSH known hosts path for the POST action. The value is empty during the MAIN action.
  */
 export const SshKnownHostsPath = core.getState('sshKnownHostsPath')
+
+/**
+ * The job this checkout started, for the POST action. The value is undefined during the MAIN action, and in a job whose earlier checkout started it.
+ */
+export const StartedJob: Job | undefined = core.getState('job')
+  ? JSON.parse(core.getState('job'))
+  : undefined
+
+/**
+ * Save the job this checkout started so the POST action can end it.
+ */
+export function setJob(job: Job) {
+  core.saveState('job', job)
+}
 
 /**
  * Save the repository path so the POST action can retrieve the value.
