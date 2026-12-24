@@ -14,6 +14,12 @@ const entry = path.join(__dirname, '..', 'lib', 'main.js')
 const testRoot = path.join(__dirname, '_temp', 'job-end')
 const onLinux = process.platform === 'linux' ? it : it.skip
 
+/** Run a command as the root of a user namespace, which owns other users. */
+const asRoot = (...command: string[]): boolean =>
+  spawnSync('unshare', ['--map-auto', '--map-root-user', ...command]).status ===
+  0
+const ofAnotherUser = asRoot('true') ? it : it.skip
+
 let runner: string
 let workspace: string
 let runnerTemp: string
@@ -65,6 +71,47 @@ describe('job-end tests', () => {
     post(first.state, first.env)
     expect(fs.existsSync(first.env['TMPDIR'])).toBe(false)
   })
+
+  onLinux('gives the job an empty folder where a lost job left its own', () => {
+    const left = path.join(runnerTemp, 't')
+    fs.mkdirSync(path.join(left, 'packs'), {recursive: true})
+    fs.writeFileSync(path.join(left, 'packs', 'a.pack'), 'bytes')
+    fs.chmodSync(path.join(left, 'packs'), 0o500)
+    fs.chmodSync(left, 0o500)
+    const {env} = main()
+    expect(env['TMPDIR']).toBe(left)
+    expect(fs.readdirSync(left)).toEqual([])
+    fs.writeFileSync(path.join(left, 'made'), '')
+    expect(fs.readdirSync(runnerTemp)).toEqual(['t'])
+  })
+
+  ofAnotherUser(
+    'gives the job a folder of its own where one of another user stands',
+    () => {
+      // What a job in a container leaves, on a host whose sudo gives nothing
+      // back.
+      const left = path.join(runnerTemp, 't')
+      fs.mkdirSync(left)
+      fs.writeFileSync(path.join(left, 'object.s'), '')
+      asRoot('chown', '-R', '1:1', left)
+      const bin = path.join(runner, 'bin')
+      fs.mkdirSync(bin)
+      fs.writeFileSync(path.join(bin, 'sudo'), '#!/bin/sh\nexit 1\n', {
+        mode: 0o755
+      })
+      const {env, state} = main({PATH: `${bin}:${process.env['PATH']}`})
+      expect(env['TMPDIR']).toBe(left)
+      expect(fs.readdirSync(left)).toEqual([])
+      fs.writeFileSync(path.join(left, 'made'), '')
+      post(state, env)
+      expect(fs.existsSync(left)).toBe(false)
+      asRoot(
+        'rm',
+        '-rf',
+        ...fs.readdirSync(runnerTemp).map(n => path.join(runnerTemp, n))
+      )
+    }
+  )
 
   onLinux('removes what steps left, folders no one may write too', () => {
     const {env, state} = main()
