@@ -97,7 +97,7 @@ export async function begin(): Promise<Job | undefined> {
     return undefined
   }
 
-  await fs.promises.mkdir(temporary, {recursive: true})
+  await makeTemporary(temporary)
   const parent = readProcess(process.ppid)
   const worker = parent?.name === 'Runner.Worker' ? parent : undefined
   const job: Job = {
@@ -453,39 +453,60 @@ function identityOf(folder: string): string | undefined {
 }
 
 /**
- * Remove the job's temporary folder, folders whose mode refuses it and
- * entries of another user included. Returns the names it held.
+ * Make the job's temporary folder at `temporary`, empty and this user's. A
+ * folder that stands there is one the runner could not remove: a job that ran
+ * in a container writes as root, and one whose runner died gave nothing back.
  */
-async function removeTemporary(job: Job): Promise<string[]> {
+async function makeTemporary(temporary: string): Promise<void> {
+  const standing = identityOf(temporary)
+  if (standing !== undefined) {
+    await removeTemporary({temporary, identity: standing})
+  }
+  await fs.promises.mkdir(temporary, {recursive: true})
+}
+
+/**
+ * Remove a job's temporary folder, folders whose mode refuses it and entries
+ * of another user included. Returns the names it held.
+ *
+ * It is renamed first, which the folder around it allows whoever owns this
+ * one. So its path is free for the next job from here on, whatever refuses to
+ * be removed, and the removal takes nothing that job puts at the path.
+ */
+async function removeTemporary(
+  job: Pick<Job, 'temporary' | 'identity'>
+): Promise<string[]> {
   if (identityOf(job.temporary) !== job.identity) {
     return []
   }
+  const aside = `${job.temporary}-${process.pid}-${Date.now()}`
+  await fs.promises.rename(job.temporary, aside)
   let names: string[] = []
   const remove = async (): Promise<unknown> => {
     try {
-      await fs.promises.rm(job.temporary, {recursive: true, force: true})
+      await fs.promises.rm(aside, {recursive: true, force: true})
       return undefined
     } catch (error) {
       return error
     }
   }
   try {
-    names = await fs.promises.readdir(job.temporary)
+    names = await fs.promises.readdir(aside)
   } catch {
     // The removal below states what refuses it.
   }
   let refused = await remove()
   if (refused) {
-    await openFolders(job.temporary)
+    await openFolders(aside)
     refused = await remove()
   }
-  if (refused && (await restoreOwnership(job.temporary))) {
-    await openFolders(job.temporary)
+  if (refused && (await restoreOwnership(aside))) {
+    await openFolders(aside)
     refused = await remove()
   }
   if (refused) {
     core.warning(
-      `The job's temporary folder could not be removed: ${(refused as any)?.message ?? refused}`
+      `The temporary folder of a job could not be removed: ${(refused as any)?.message ?? refused}`
     )
   }
   return names

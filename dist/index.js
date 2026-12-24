@@ -2579,7 +2579,7 @@ function begin() {
         if (process.env['TMPDIR'] === temporary) {
             return undefined;
         }
-        yield fs.promises.mkdir(temporary, { recursive: true });
+        yield makeTemporary(temporary);
         const parent = readProcess(process.ppid);
         const worker = (parent === null || parent === void 0 ? void 0 : parent.name) === 'Runner.Worker' ? parent : undefined;
         const job = {
@@ -2912,8 +2912,26 @@ function identityOf(folder) {
     }
 }
 /**
- * Remove the job's temporary folder, folders whose mode refuses it and
- * entries of another user included. Returns the names it held.
+ * Make the job's temporary folder at `temporary`, empty and this user's. A
+ * folder that stands there is one the runner could not remove: a job that ran
+ * in a container writes as root, and one whose runner died gave nothing back.
+ */
+function makeTemporary(temporary) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const standing = identityOf(temporary);
+        if (standing !== undefined) {
+            yield removeTemporary({ temporary, identity: standing });
+        }
+        yield fs.promises.mkdir(temporary, { recursive: true });
+    });
+}
+/**
+ * Remove a job's temporary folder, folders whose mode refuses it and entries
+ * of another user included. Returns the names it held.
+ *
+ * It is renamed first, which the folder around it allows whoever owns this
+ * one. So its path is free for the next job from here on, whatever refuses to
+ * be removed, and the removal takes nothing that job puts at the path.
  */
 function removeTemporary(job) {
     return __awaiter(this, void 0, void 0, function* () {
@@ -2921,10 +2939,12 @@ function removeTemporary(job) {
         if (identityOf(job.temporary) !== job.identity) {
             return [];
         }
+        const aside = `${job.temporary}-${process.pid}-${Date.now()}`;
+        yield fs.promises.rename(job.temporary, aside);
         let names = [];
         const remove = () => __awaiter(this, void 0, void 0, function* () {
             try {
-                yield fs.promises.rm(job.temporary, { recursive: true, force: true });
+                yield fs.promises.rm(aside, { recursive: true, force: true });
                 return undefined;
             }
             catch (error) {
@@ -2932,22 +2952,22 @@ function removeTemporary(job) {
             }
         });
         try {
-            names = yield fs.promises.readdir(job.temporary);
+            names = yield fs.promises.readdir(aside);
         }
         catch (_b) {
             // The removal below states what refuses it.
         }
         let refused = yield remove();
         if (refused) {
-            yield openFolders(job.temporary);
+            yield openFolders(aside);
             refused = yield remove();
         }
-        if (refused && (yield (0, git_directory_helper_1.restoreOwnership)(job.temporary))) {
-            yield openFolders(job.temporary);
+        if (refused && (yield (0, git_directory_helper_1.restoreOwnership)(aside))) {
+            yield openFolders(aside);
             refused = yield remove();
         }
         if (refused) {
-            core.warning(`The job's temporary folder could not be removed: ${(_a = refused === null || refused === void 0 ? void 0 : refused.message) !== null && _a !== void 0 ? _a : refused}`);
+            core.warning(`The temporary folder of a job could not be removed: ${(_a = refused === null || refused === void 0 ? void 0 : refused.message) !== null && _a !== void 0 ? _a : refused}`);
         }
         return names;
     });
